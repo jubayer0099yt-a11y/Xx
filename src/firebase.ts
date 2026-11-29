@@ -1,13 +1,44 @@
 import { initializeApp } from 'firebase/app';
+import { getAuth, GoogleAuthProvider } from 'firebase/auth';
 import {
   getFirestore,
   doc,
   getDocFromServer,
+  Timestamp,
 } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
 
 const app = initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+export const auth = getAuth(app);
+
+export const PRIMARY_ADMIN_GMAIL = 'jubayer4732@gmail.com';
+export const AUTHORIZED_ADMIN_EMAILS = [
+  'jubayer4732@gmail.com',
+  'jubayer0099yt@gmail.com',
+] as const;
+
+export function isAuthorizedAdminEmail(email: string | null | undefined): boolean {
+  if (!email) return false;
+  const normalized = email.trim().toLowerCase();
+  return AUTHORIZED_ADMIN_EMAILS.some((allowed) => allowed === normalized);
+}
+
+export const cloudInboxProvider = new GoogleAuthProvider();
+cloudInboxProvider.setCustomParameters({
+  login_hint: PRIMARY_ADMIN_GMAIL,
+  prompt: 'select_account',
+});
+
+export interface FirestoreContactMessage {
+  id: string;
+  name: string;
+  email: string;
+  message: string;
+  status: 'unread' | 'read';
+  createdAt: Timestamp | null;
+  updatedAt: Timestamp | null;
+}
 
 export const MESSAGE_CONSTRAINTS = {
   NAME_MIN: 2,
@@ -32,6 +63,17 @@ export interface FirestoreErrorInfo {
   error: string;
   operationType: OperationType;
   path: string | null;
+  authInfo: {
+    userId?: string | null;
+    email?: string | null;
+    emailVerified?: boolean | null;
+    isAnonymous?: boolean | null;
+    tenantId?: string | null;
+    providerInfo?: {
+      providerId?: string | null;
+      email?: string | null;
+    }[];
+  };
 }
 
 export function handleFirestoreError(
@@ -41,6 +83,18 @@ export function handleFirestoreError(
 ): never {
   const errInfo: FirestoreErrorInfo = {
     error: error instanceof Error ? error.message : String(error),
+    authInfo: {
+      userId: auth.currentUser?.uid,
+      email: auth.currentUser?.email,
+      emailVerified: auth.currentUser?.emailVerified,
+      isAnonymous: auth.currentUser?.isAnonymous,
+      tenantId: auth.currentUser?.tenantId,
+      providerInfo:
+        auth.currentUser?.providerData?.map((provider) => ({
+          providerId: provider.providerId,
+          email: provider.email,
+        })) || [],
+    },
     operationType,
     path,
   };

@@ -90,7 +90,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
   let deliveredVia: 'email' | 'saved' = 'saved';
 
   const resendKey = process.env.RESEND_API_KEY;
-  const recipientEmail = process.env.CONTACT_RECIPIENT_EMAIL || 'jubayer0099yt@gmail.com';
+  const recipientEmail = process.env.CONTACT_RECIPIENT_EMAIL || 'jubayer4732@gmail.com';
 
   if (resendKey && resendKey.trim().length > 0) {
     try {

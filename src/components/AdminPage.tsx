@@ -1,10 +1,30 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  User as FirebaseUser,
+  onAuthStateChanged,
+  signInWithPopup,
+  signOut as firebaseSignOut,
+} from 'firebase/auth';
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  onSnapshot,
+  orderBy,
+  query,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+} from 'firebase/firestore';
 import {
   ArrowLeft,
   Calendar,
   Check,
   CheckCheck,
   Clock,
+  Cloud,
+  CloudOff,
   Copy,
   Eye,
   EyeOff,
@@ -14,12 +34,22 @@ import {
   LogOut,
   Mail,
   MailOpen,
+  Radio,
   RefreshCw,
   Search,
   ShieldCheck,
   Trash2,
   User as UserIcon,
 } from 'lucide-react';
+import {
+  auth,
+  cloudInboxProvider,
+  db,
+  handleFirestoreError,
+  isAuthorizedAdminEmail,
+  OperationType,
+  PRIMARY_ADMIN_GMAIL,
+} from '../firebase';
 import { Language, TRANSLATIONS } from '../data/i18n';
 import { ThemeConfig } from '../data/themes';
 import { PROFILE_DATA } from '../data/links';
@@ -42,9 +72,25 @@ export interface AdminMessageRecord {
   deliveredVia?: 'email' | 'saved';
   createdAt: string;
   updatedAt: string | null;
+  source?: 'firestore' | 'server';
 }
 
 type InboxFilter = 'all' | 'unread' | 'read';
+
+function toIsoStringSafe(value: unknown): string | null {
+  if (!value) return null;
+  if (typeof value === 'string') return value;
+  if (
+    typeof value === 'object' &&
+    value !== null &&
+    'toDate' in value &&
+    typeof (value as { toDate?: unknown }).toDate === 'function'
+  ) {
+    const d = (value as { toDate: () => Date }).toDate();
+    return Number.isNaN(d.getTime()) ? null : d.toISOString();
+  }
+  return null;
+}
 
 function formatDateAndTime(
   isoDate: string | null | undefined,
@@ -85,7 +131,7 @@ export function AdminPage({
   const [isConfigured, setIsConfigured] = useState(true);
   const [apiUnreachable, setApiUnreachable] = useState(false);
 
-  // Server-verified HttpOnly cookie session state (no token kept in JS or browser storage)
+  // Server-verified HttpOnly cookie session state (no token stored in JS or browser storage)
   const [isAuthenticated, setIsAuthenticated] = useState(false);
   const [adminUsername, setAdminUsername] = useState<string | null>(null);
 
@@ -95,14 +141,25 @@ export function AdminPage({
   const [isSubmittingAuth, setIsSubmittingAuth] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
 
-  const [messages, setMessages] = useState<AdminMessageRecord[]>([]);
+  // Server inbox messages + Real-Time Firebase Firestore messages (jubayer4732@gmail.com)
+  const [serverMessages, setServerMessages] = useState<AdminMessageRecord[]>([]);
+  const [firestoreMessages, setFirestoreMessages] = useState<AdminMessageRecord[]>([]);
   const [isLoadingMessages, setIsLoadingMessages] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+
+  const [cloudUser, setCloudUser] = useState<FirebaseUser | null>(null);
+  const [isCloudAdminVerified, setIsCloudAdminVerified] = useState(false);
+  const [isConnectingCloud, setIsConnectingCloud] = useState(false);
+  const [cloudError, setCloudError] = useState<string | null>(null);
+
   const [filter, setFilter] = useState<InboxFilter>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [busyMessageId, setBusyMessageId] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+
+  const initialSnapshotLoadedRef = useRef(false);
+  const prevFirestoreCountRef = useRef(0);
 
   // Check server configuration status & existing HttpOnly session cookie on mount
   useEffect(() => {
@@ -179,52 +236,207 @@ export function AdminPage({
   const clearSession = useCallback((errorMsg?: string) => {
     setIsAuthenticated(false);
     setAdminUsername(null);
-    setMessages([]);
+    setServerMessages([]);
+    setFirestoreMessages([]);
     setConfirmDeleteId(null);
+    initialSnapshotLoadedRef.current = false;
+    prevFirestoreCountRef.current = 0;
     if (errorMsg) {
       setAuthError(errorMsg);
     }
   }, []);
 
-  const fetchMessages = useCallback(async () => {
-    setIsLoadingMessages(true);
-    setActionError(null);
-    try {
-      const res = await fetch('/api/admin/messages', {
-        credentials: 'include',
-        cache: 'no-store',
-      });
-      if (res.status === 401) {
-        clearSession(
-          lang === 'bn'
-            ? 'সেশন শেষ হয়ে গেছে। অনুগ্রহ করে আবার লগইন করুন।'
-            : 'Session expired. Please sign in again.'
-        );
-        return;
+  const fetchServerMessages = useCallback(
+    async (silent = false) => {
+      if (!silent) {
+        setIsLoadingMessages(true);
+        setActionError(null);
       }
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data?.ok || !Array.isArray(data?.messages)) {
-        setActionError(
-          typeof data?.error === 'string' ? data.error : 'Failed to load messages.'
+      try {
+        const res = await fetch('/api/admin/messages', {
+          credentials: 'include',
+          cache: 'no-store',
+        });
+        if (res.status === 401) {
+          clearSession(
+            lang === 'bn'
+              ? 'সেশন শেষ হয়ে গেছে। অনুগ্রহ করে আবার লগইন করুন।'
+              : 'Session expired. Please sign in again.'
+          );
+          return;
+        }
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data?.ok || !Array.isArray(data?.messages)) {
+          if (!silent) {
+            setActionError(
+              typeof data?.error === 'string' ? data.error : 'Failed to load messages.'
+            );
+          }
+          return;
+        }
+        setServerMessages(
+          data.messages.map((item: AdminMessageRecord) => ({
+            ...item,
+            source: 'server' as const,
+          }))
         );
-        return;
+      } catch {
+        if (!silent) {
+          setActionError(
+            lang === 'bn'
+              ? 'সার্ভার থেকে মেসেজ লোড করা যায়নি।'
+              : 'Unable to fetch messages from the server.'
+          );
+        }
+      } finally {
+        if (!silent) {
+          setIsLoadingMessages(false);
+        }
       }
-      setMessages(data.messages);
-    } catch {
-      setActionError(
-        lang === 'bn'
-          ? 'সার্ভার থেকে মেসেজ লোড করা যায়নি।'
-          : 'Unable to fetch messages from the server.'
-      );
-    } finally {
-      setIsLoadingMessages(false);
-    }
-  }, [clearSession, lang]);
+    },
+    [clearSession, lang]
+  );
 
+  // Fetch server messages + light background polling while admin dashboard is active
   useEffect(() => {
     if (!isAuthenticated) return;
-    void fetchMessages();
-  }, [isAuthenticated, fetchMessages]);
+    void fetchServerMessages(false);
+    const intervalId = window.setInterval(() => {
+      void fetchServerMessages(true);
+    }, 8000);
+    return () => window.clearInterval(intervalId);
+  }, [isAuthenticated, fetchServerMessages]);
+
+  // Monitor Firebase Auth state strictly AFTER server-side Admin authentication succeeds
+  useEffect(() => {
+    if (!isAuthenticated) {
+      setIsCloudAdminVerified(false);
+      setFirestoreMessages([]);
+      return;
+    }
+
+    const unsubscribe = onAuthStateChanged(auth, async (currentUser) => {
+      setCloudUser(currentUser);
+      setCloudError(null);
+
+      if (!currentUser) {
+        setIsCloudAdminVerified(false);
+        setFirestoreMessages([]);
+        return;
+      }
+
+      const emailAllowed =
+        Boolean(currentUser.emailVerified) && isAuthorizedAdminEmail(currentUser.email);
+
+      if (!emailAllowed) {
+        setIsCloudAdminVerified(false);
+        setFirestoreMessages([]);
+        setCloudError(t.adminRealtimeWrongEmail);
+        try {
+          await firebaseSignOut(auth);
+        } catch {
+          // Ignore sign-out cleanup error
+        }
+        return;
+      }
+
+      const adminPath = `admins/${currentUser.uid}`;
+      try {
+        const adminRef = doc(db, 'admins', currentUser.uid);
+        const snap = await getDoc(adminRef);
+        if (!snap.exists()) {
+          await setDoc(adminRef, {
+            uid: currentUser.uid,
+            email: currentUser.email,
+            displayName: (currentUser.displayName || 'JUBAYER').slice(0, 100),
+            createdAt: serverTimestamp(),
+          });
+        }
+        setIsCloudAdminVerified(true);
+      } catch (err) {
+        try {
+          handleFirestoreError(err, OperationType.WRITE, adminPath);
+        } catch (wrapped) {
+          setCloudError(
+            wrapped instanceof Error
+              ? wrapped.message
+              : 'Failed to verify cloud inbox permissions.'
+          );
+        }
+        setIsCloudAdminVerified(false);
+      }
+    });
+
+    return () => unsubscribe();
+  }, [isAuthenticated, t.adminRealtimeWrongEmail]);
+
+  // Attach real-time Firestore onSnapshot listener when both server session & jubayer4732@gmail.com are verified
+  useEffect(() => {
+    if (!isAuthenticated || !isCloudAdminVerified) {
+      return;
+    }
+
+    const messagesQuery = query(
+      collection(db, 'messages'),
+      orderBy('createdAt', 'desc')
+    );
+
+    const unsubscribe = onSnapshot(
+      messagesQuery,
+      (snapshot) => {
+        const nextList: AdminMessageRecord[] = snapshot.docs.map((docSnap) => {
+          const data = docSnap.data();
+          return {
+            id: docSnap.id,
+            name: typeof data.name === 'string' ? data.name : '',
+            email: typeof data.email === 'string' ? data.email : '',
+            message: typeof data.message === 'string' ? data.message : '',
+            status: data.status === 'read' ? 'read' : 'unread',
+            createdAt: toIsoStringSafe(data.createdAt) || new Date().toISOString(),
+            updatedAt: toIsoStringSafe(data.updatedAt),
+            source: 'firestore',
+          };
+        });
+
+        if (
+          initialSnapshotLoadedRef.current &&
+          nextList.length > prevFirestoreCountRef.current
+        ) {
+          playCopySound(soundEnabled);
+        }
+        initialSnapshotLoadedRef.current = true;
+        prevFirestoreCountRef.current = nextList.length;
+        setFirestoreMessages(nextList);
+      },
+      (error) => {
+        try {
+          handleFirestoreError(error, OperationType.LIST, 'messages');
+        } catch (wrapped) {
+          setCloudError(
+            wrapped instanceof Error
+              ? wrapped.message
+              : 'Real-time Firestore sync error.'
+          );
+        }
+      }
+    );
+
+    return () => unsubscribe();
+  }, [isAuthenticated, isCloudAdminVerified, soundEnabled]);
+
+  // Merge real-time Firestore messages + server inbox messages seamlessly
+  const messages = useMemo(() => {
+    const map = new Map<string, AdminMessageRecord>();
+    for (const msg of serverMessages) {
+      map.set(msg.id, msg);
+    }
+    for (const msg of firestoreMessages) {
+      map.set(msg.id, msg);
+    }
+    return Array.from(map.values()).sort(
+      (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+    );
+  }, [serverMessages, firestoreMessages]);
 
   const handleAuthSubmit = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
@@ -296,7 +508,6 @@ export function AdminPage({
         return;
       }
 
-      // Verify HttpOnly session cookie round-trip cleanly with /api/admin/session
       const sessionVerifyRes = await fetch('/api/admin/session', {
         credentials: 'include',
         cache: 'no-store',
@@ -327,6 +538,53 @@ export function AdminPage({
     }
   };
 
+  const handleConnectCloudInbox = async () => {
+    playTapSound(soundEnabled);
+    setCloudError(null);
+    setIsConnectingCloud(true);
+    try {
+      await signInWithPopup(auth, cloudInboxProvider);
+    } catch (error: unknown) {
+      const code =
+        typeof error === 'object' && error !== null && 'code' in error
+          ? String((error as { code?: unknown }).code)
+          : '';
+      if (code === 'auth/unauthorized-domain') {
+        const host = typeof window !== 'undefined' ? window.location.hostname : 'this domain';
+        setCloudError(
+          lang === 'bn'
+            ? `এই ডোমেইন (${host}) Firebase Console → Authentication → Settings → Authorized domains-এ যোগ করুন।`
+            : `Add (${host}) to Firebase Console → Authentication → Settings → Authorized domains.`
+        );
+      } else if (code === 'auth/popup-blocked') {
+        setCloudError(
+          lang === 'bn'
+            ? 'ব্রাউজারে পপআপ ব্লক করা আছে। পপআপ Allow করে আবার চেষ্টা করুন।'
+            : 'Browser blocked the popup. Please allow popups and try again.'
+        );
+      } else if (code !== 'auth/popup-closed-by-user') {
+        setCloudError(
+          error instanceof Error ? error.message : 'Could not connect cloud inbox.'
+        );
+      }
+    } finally {
+      setIsConnectingCloud(false);
+    }
+  };
+
+  const handleDisconnectCloudInbox = async () => {
+    playTapSound(soundEnabled);
+    setIsCloudAdminVerified(false);
+    setFirestoreMessages([]);
+    initialSnapshotLoadedRef.current = false;
+    prevFirestoreCountRef.current = 0;
+    try {
+      await firebaseSignOut(auth);
+    } catch {
+      // Ignore sign-out error
+    }
+  };
+
   const handleSignOut = async () => {
     playTapSound(soundEnabled);
     clearSession();
@@ -352,32 +610,51 @@ export function AdminPage({
     const nextStatus = msg.status === 'read' ? 'unread' : 'read';
 
     try {
-      const res = await fetch(`/api/admin/messages/${encodeURIComponent(msg.id)}`, {
-        method: 'PATCH',
-        credentials: 'include',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Requested-With': 'XMLHttpRequest',
-        },
-        body: JSON.stringify({ status: nextStatus }),
-      });
+      let updatedAny = false;
 
-      if (res.status === 401) {
-        clearSession();
-        return;
+      if (isCloudAdminVerified && firestoreMessages.some((m) => m.id === msg.id)) {
+        const path = `messages/${msg.id}`;
+        try {
+          await updateDoc(doc(db, 'messages', msg.id), {
+            status: nextStatus,
+            updatedAt: serverTimestamp(),
+          });
+          updatedAny = true;
+        } catch (err) {
+          handleFirestoreError(err, OperationType.UPDATE, path);
+        }
       }
 
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data?.ok || !data?.message) {
-        setActionError(
-          typeof data?.error === 'string' ? data.error : 'Could not update message status.'
-        );
-        return;
-      }
+      if (serverMessages.some((m) => m.id === msg.id) || !updatedAny) {
+        const res = await fetch(`/api/admin/messages/${encodeURIComponent(msg.id)}`, {
+          method: 'PATCH',
+          credentials: 'include',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'XMLHttpRequest',
+          },
+          body: JSON.stringify({ status: nextStatus }),
+        });
 
-      setMessages((prev) =>
-        prev.map((item) => (item.id === msg.id ? data.message : item))
-      );
+        if (res.status === 401) {
+          clearSession();
+          return;
+        }
+
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && data?.ok && data?.message) {
+          updatedAny = true;
+          setServerMessages((prev) =>
+            prev.map((item) =>
+              item.id === msg.id ? { ...data.message, source: 'server' as const } : item
+            )
+          );
+        } else if (!updatedAny && res.status !== 404) {
+          setActionError(
+            typeof data?.error === 'string' ? data.error : 'Could not update message status.'
+          );
+        }
+      }
     } catch {
       setActionError(
         lang === 'bn'
@@ -396,29 +673,47 @@ export function AdminPage({
     setActionError(null);
 
     try {
-      const res = await fetch(`/api/admin/messages/${encodeURIComponent(msgId)}`, {
-        method: 'DELETE',
-        credentials: 'include',
-        headers: {
-          'X-Requested-With': 'XMLHttpRequest',
-        },
-      });
+      let deletedAny = false;
 
-      if (res.status === 401) {
-        clearSession();
-        return;
+      if (isCloudAdminVerified && firestoreMessages.some((m) => m.id === msgId)) {
+        const path = `messages/${msgId}`;
+        try {
+          await deleteDoc(doc(db, 'messages', msgId));
+          deletedAny = true;
+        } catch (err) {
+          handleFirestoreError(err, OperationType.DELETE, path);
+        }
       }
 
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data?.ok) {
-        setActionError(
-          typeof data?.error === 'string' ? data.error : 'Could not delete message.'
-        );
-        return;
+      if (serverMessages.some((m) => m.id === msgId) || !deletedAny) {
+        const res = await fetch(`/api/admin/messages/${encodeURIComponent(msgId)}`, {
+          method: 'DELETE',
+          credentials: 'include',
+          headers: {
+            'X-Requested-With': 'XMLHttpRequest',
+          },
+        });
+
+        if (res.status === 401) {
+          clearSession();
+          return;
+        }
+
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && data?.ok) {
+          deletedAny = true;
+          setServerMessages((prev) => prev.filter((item) => item.id !== msgId));
+        } else if (!deletedAny && res.status !== 404) {
+          setActionError(
+            typeof data?.error === 'string' ? data.error : 'Could not delete message.'
+          );
+          return;
+        }
       }
 
-      setMessages((prev) => prev.filter((item) => item.id !== msgId));
-      setConfirmDeleteId(null);
+      if (deletedAny) {
+        setConfirmDeleteId(null);
+      }
     } catch {
       setActionError(
         lang === 'bn'
@@ -560,7 +855,7 @@ export function AdminPage({
           <p className="text-xs text-slate-400">{t.adminSubtitle}</p>
         </div>
       ) : !isAuthenticated ? (
-        /* Username & Password Admin Login (or First-Run Setup when unconfigured) */
+        /* Username & Password Admin Login (Server-Side Gate) */
         <div
           className={`rounded-3xl border backdrop-blur-xl p-6 sm:p-8 max-w-md mx-auto space-y-5 relative overflow-hidden ${cardSurface}`}
         >
@@ -691,6 +986,95 @@ export function AdminPage({
       ) : (
         /* Authenticated Admin Inbox Dashboard */
         <div className="space-y-5">
+          {/* Real-Time Cloud Inbox Connection Bar (jubayer4732@gmail.com) */}
+          <div
+            className={`rounded-2xl border p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+              isCloudAdminVerified
+                ? isLight
+                  ? 'bg-emerald-50/90 border-emerald-200 text-emerald-900'
+                  : 'bg-emerald-500/10 border-emerald-400/30 text-emerald-100'
+                : cardSurface
+            }`}
+          >
+            {isCloudAdminVerified && cloudUser ? (
+              <>
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse shrink-0" />
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold flex items-center gap-1.5">
+                      <Radio className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                      <span>{t.adminRealtimeLive}</span>
+                    </div>
+                    <div className="text-[11px] opacity-80 font-mono truncate">
+                      {cloudUser.email || PRIMARY_ADMIN_GMAIL}
+                    </div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleDisconnectCloudInbox}
+                  className={`px-3 py-1.5 rounded-xl border text-xs font-semibold inline-flex items-center gap-1.5 self-start sm:self-auto transition-colors ${
+                    isLight
+                      ? 'bg-white hover:bg-slate-100 text-slate-700 border-emerald-200'
+                      : 'bg-white/10 hover:bg-white/15 text-emerald-100 border-emerald-400/30'
+                  }`}
+                >
+                  <CloudOff className="w-3.5 h-3.5" />
+                  <span>{t.adminRealtimeDisconnect}</span>
+                </button>
+              </>
+            ) : (
+              <>
+                <div className="flex items-start gap-2.5">
+                  <div className="w-9 h-9 rounded-xl bg-amber-400/15 border border-amber-400/30 text-amber-400 flex items-center justify-center shrink-0">
+                    <Cloud className="w-4 h-4" />
+                  </div>
+                  <div>
+                    <div className="text-xs font-semibold">{t.adminRealtimeConnectTitle}</div>
+                    <p
+                      className={`text-[11px] mt-0.5 ${
+                        isLight ? 'text-slate-600' : 'text-slate-300/80'
+                      }`}
+                    >
+                      {t.adminRealtimeConnectDesc}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={isConnectingCloud}
+                  onClick={handleConnectCloudInbox}
+                  className="px-3.5 py-2 rounded-xl text-xs font-semibold bg-amber-400 hover:bg-amber-300 text-[#060d1f] inline-flex items-center gap-1.5 shrink-0 transition-all active:scale-95 disabled:opacity-60"
+                >
+                  {isConnectingCloud ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      <span>{t.adminRealtimeConnecting}</span>
+                    </>
+                  ) : (
+                    <>
+                      <Radio className="w-3.5 h-3.5" />
+                      <span>{t.adminRealtimeConnectBtn}</span>
+                    </>
+                  )}
+                </button>
+              </>
+            )}
+          </div>
+
+          {cloudError && (
+            <div
+              role="alert"
+              className={`text-xs rounded-2xl px-4 py-3 border ${
+                isLight
+                  ? 'bg-red-50 border-red-200 text-red-700'
+                  : 'bg-red-500/15 border-red-400/35 text-red-300'
+              }`}
+            >
+              {cloudError}
+            </div>
+          )}
+
           <div
             className={`rounded-3xl border backdrop-blur-xl p-5 sm:p-6 relative overflow-hidden ${cardSurface}`}
           >
@@ -736,7 +1120,7 @@ export function AdminPage({
                   type="button"
                   onClick={() => {
                     playTapSound(soundEnabled);
-                    if (isAuthenticated) void fetchMessages();
+                    if (isAuthenticated) void fetchServerMessages(false);
                   }}
                   disabled={isLoadingMessages}
                   title={t.adminRefresh}

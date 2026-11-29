@@ -175,36 +175,46 @@ export function ContactFormSection({
     const path = `messages/${messageId}`;
 
     try {
-      const response = await fetch('/api/contact', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          id: messageId,
-          name: cleanName,
-          email: cleanEmail,
-          message: cleanMsg,
-          website: honeypot,
-          formLoadedAt: formLoadedAtRef.current,
-        }),
-      });
+      let apiSucceeded = false;
+      try {
+        const response = await fetch('/api/contact', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            id: messageId,
+            name: cleanName,
+            email: cleanEmail,
+            message: cleanMsg,
+            website: honeypot,
+            formLoadedAt: formLoadedAtRef.current,
+          }),
+        });
 
-      const data = await response.json().catch(() => ({} as { ok?: boolean; error?: string }));
-      if (!response.ok || !data?.ok) {
+        const data = await response.json().catch(() => ({} as { ok?: boolean; error?: string }));
         if (response.status === 429) {
           setErrors({ general: t.contactErrRateLimit });
-        } else {
-          setErrors({
-            general: typeof data?.error === 'string' && data.error.length > 0
-              ? data.error
-              : t.contactErrGeneric,
-          });
+          return;
         }
-        return;
+        if (response.status === 400) {
+          setErrors({
+            general:
+              typeof data?.error === 'string' && data.error.length > 0
+                ? data.error
+                : t.contactErrGeneric,
+          });
+          return;
+        }
+        if (response.ok && data?.ok) {
+          apiSucceeded = true;
+        }
+      } catch {
+        // Continue to Firestore persistence so real-time inbox still receives the message
       }
 
-      // Mirror validated message create into Firestore safely
+      // Persist validated message directly into Firebase Firestore for real-time Admin Inbox
+      let firestoreSucceeded = false;
       try {
         await setDoc(doc(db, 'messages', messageId), {
           name: cleanName,
@@ -213,12 +223,20 @@ export function ContactFormSection({
           status: 'unread',
           createdAt: serverTimestamp(),
         });
+        firestoreSucceeded = true;
       } catch (firestoreErr) {
-        try {
-          handleFirestoreError(firestoreErr, OperationType.CREATE, path);
-        } catch {
-          // Non-fatal: server inbox already captured the message
+        if (!apiSucceeded) {
+          try {
+            handleFirestoreError(firestoreErr, OperationType.CREATE, path);
+          } catch {
+            // Handled below if both failed
+          }
         }
+      }
+
+      if (!apiSucceeded && !firestoreSucceeded) {
+        setErrors({ general: t.contactErrGeneric });
+        return;
       }
 
       recordClientSendTimestamp();
