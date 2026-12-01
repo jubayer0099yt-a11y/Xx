@@ -15,8 +15,8 @@ export const BIO_LINKS: BioLink[] = [
   {
     id: 'youtube',
     title: 'YouTube',
-    subtitle: '@viralmasterbd · Official Channel',
-    url: 'https://youtube.com/@viralmasterbd?si=G1tYebPNSiJwBRsT',
+    subtitle: '@Jubayer_1xz · Official Channel',
+    url: 'https://www.youtube.com/@Jubayer_1xz',
     platform: 'youtube',
     category: 'video',
     featured: true,

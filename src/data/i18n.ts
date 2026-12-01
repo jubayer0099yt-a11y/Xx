@@ -43,7 +43,7 @@ export const TRANSLATIONS = {
     copyLinkHint: 'Copy URL',
 
     // Subtitles
-    youtubeSub: '@viralmasterbd · Official Channel',
+    youtubeSub: '@Jubayer_1xz · Official Channel',
     tiktokSub: '@animehj22 · Edits & Viral Videos',
     facebookSub: 'Official Page & Community Updates',
     instagramSub: '@aki_rakitsune · Stories & Behind The Scenes',
@@ -191,7 +191,7 @@ export const TRANSLATIONS = {
     copyLinkHint: 'লিংক কপি করুন',
 
     // Subtitles
-    youtubeSub: '@viralmasterbd · অফিশিয়াল চ্যানেল',
+    youtubeSub: '@Jubayer_1xz · অফিশিয়াল চ্যানেল',
     tiktokSub: '@animehj22 · এডিট ও ভাইরাল ভিডিও',
     facebookSub: 'অফিশিয়াল পেজ ও কমিউনিটি আপডেট',
     instagramSub: '@aki_rakitsune · স্টোরিজ ও বিহাইন্ড দ্য সিন',
