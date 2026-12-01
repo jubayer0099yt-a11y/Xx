@@ -79,7 +79,7 @@
   "firestore": {
     "/messages/{messageId}": {
       "schema": { "$ref": "#/entities/ContactMessage" },
-      "description": "Stores visitor messages submitted from Contact Me. Publicly writable on create with strict validation; readable, updatable, and deletable exclusively by verified Admin (jubayer4732@gmail.com)."
+      "description": "Stores visitor messages submitted from Contact Me. Publicly writable on create with strict validation; readable, updatable, and deletable exclusively by verified Admins (jubayer4732@gmail.com or jubayer0099yt@gmail.com)."
     },
     "/admins/{adminUid}": {
       "schema": { "$ref": "#/entities/AdminProfile" },

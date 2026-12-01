@@ -117,6 +117,23 @@ function formatDateAndTime(
   };
 }
 
+function formatFirestoreErrorText(err: unknown): string {
+  const code =
+    typeof err === 'object' && err !== null && 'code' in err
+      ? String((err as { code?: unknown }).code)
+      : '';
+  const msg = err instanceof Error ? err.message : String(err);
+  try {
+    const parsed = JSON.parse(msg) as { error?: unknown };
+    if (typeof parsed?.error === 'string' && parsed.error.length > 0) {
+      return code ? `${code}: ${parsed.error}` : parsed.error;
+    }
+  } catch {
+    // Plain error string
+  }
+  return code ? `${code}: ${msg}` : msg;
+}
+
 export function AdminPage({
   lang,
   onSelectLanguage,
@@ -568,10 +585,11 @@ export function AdminPage({
         try {
           handleFirestoreError(err, OperationType.WRITE, adminPath);
         } catch (wrapped) {
+          const detail = formatFirestoreErrorText(wrapped);
           setCloudError(
-            wrapped instanceof Error
-              ? wrapped.message
-              : 'Failed to verify cloud inbox permissions.'
+            lang === 'bn'
+              ? `ক্লাউড অ্যাডমিন যাচাই ব্যর্থ হয়েছে (${detail})।`
+              : `Failed to verify cloud inbox permissions (${detail}).`
           );
         }
         setIsCloudAdminVerified(false);
@@ -1005,15 +1023,18 @@ export function AdminPage({
           );
         } else if (!updatedAny && res.status !== 404) {
           setActionError(
-            typeof data?.error === 'string' ? data.error : 'Could not update message status.'
+            typeof data?.error === 'string' && data.error.length > 0
+              ? data.error
+              : `Could not update message status (HTTP ${res.status}).`
           );
         }
       }
-    } catch {
+    } catch (err) {
+      const detail = formatFirestoreErrorText(err);
       setActionError(
         lang === 'bn'
-          ? 'মেসেজের অবস্থা পরিবর্তন করা যায়নি।'
-          : 'Failed to update message status.'
+          ? `মেসেজের অবস্থা পরিবর্তন করা যায়নি (${detail})।`
+          : `Failed to update message status (${detail}).`
       );
     } finally {
       setBusyMessageId(null);
@@ -1057,7 +1078,9 @@ export function AdminPage({
           setServerMessages((prev) => prev.filter((item) => item.id !== msgId));
         } else if (!deletedAny && res.status !== 404) {
           setActionError(
-            typeof data?.error === 'string' ? data.error : 'Could not delete message.'
+            typeof data?.error === 'string' && data.error.length > 0
+              ? data.error
+              : `Could not delete message (HTTP ${res.status}).`
           );
           return;
         }
@@ -1066,11 +1089,12 @@ export function AdminPage({
       if (deletedAny) {
         setConfirmDeleteId(null);
       }
-    } catch {
+    } catch (err) {
+      const detail = formatFirestoreErrorText(err);
       setActionError(
         lang === 'bn'
-          ? 'মেসেজ ডিলিট করা যায়নি।'
-          : 'Failed to delete message.'
+          ? `মেসেজ ডিলিট করা যায়নি (${detail})।`
+          : `Failed to delete message (${detail}).`
       );
     } finally {
       setBusyMessageId(null);
@@ -1790,7 +1814,11 @@ export function AdminPage({
                   isLight ? 'text-slate-500' : 'text-slate-400'
                 }`}
               >
-                {t.adminEmptyDesc}
+                {messages.length === 0 && !isCloudAdminVerified
+                  ? lang === 'bn'
+                    ? 'Firebase Firestore থেকে পুরোনো ও নতুন সব মেসেজ লোড করতে উপরের "Admin Gmail যুক্ত করুন" বাটনে ক্লিক করে অনুমোদিত Gmail দিয়ে লগইন করুন।'
+                    : 'Click "Connect Admin Gmail" above to load all historical and real-time messages from Firebase Firestore.'
+                  : t.adminEmptyDesc}
               </p>
             </div>
           ) : (

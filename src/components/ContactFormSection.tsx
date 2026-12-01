@@ -175,8 +175,10 @@ export function ContactFormSection({
     const path = `messages/${messageId}`;
 
     try {
-      const apiPromise = (async () => {
-        const response = await fetch('/api/contact', {
+      // Step 1: Submit to backend API and require an explicit successful JSON response
+      let apiResponse: Response;
+      try {
+        apiResponse = await fetch('/api/contact', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -190,49 +192,83 @@ export function ContactFormSection({
             formLoadedAt: formLoadedAtRef.current,
           }),
         });
-
-        const data = await response.json().catch(() => ({} as { ok?: boolean; error?: string }));
-        return { status: response.status, ok: response.ok && Boolean(data?.ok), error: data?.error };
-      })();
-
-      const firestorePromise = setDoc(doc(db, 'messages', messageId), {
-        name: cleanName,
-        email: cleanEmail,
-        message: cleanMsg,
-        status: 'unread',
-        createdAt: serverTimestamp(),
-      });
-
-      const [apiSettled, firestoreSettled] = await Promise.allSettled([
-        apiPromise,
-        firestorePromise,
-      ]);
-
-      const apiResult =
-        apiSettled.status === 'fulfilled'
-          ? apiSettled.value
-          : { status: 0, ok: false, error: undefined };
-      const apiSucceeded = apiResult.ok;
-      const firestoreSucceeded = firestoreSettled.status === 'fulfilled';
-
-      if (!firestoreSucceeded) {
-        try {
-          handleFirestoreError(firestoreSettled.reason, OperationType.CREATE, path);
-        } catch {
-          // Diagnostic logged; only fail user flow if backend persistence also failed
-        }
+      } catch (networkErr) {
+        const detail = networkErr instanceof Error ? networkErr.message : 'Network error';
+        setErrors({
+          general:
+            lang === 'bn'
+              ? `API সার্ভারে সংযোগ করা যায়নি (${detail})। অনুগ্রহ করে পরে আবার চেষ্টা করুন।`
+              : `Unable to reach contact API (${detail}). Please try again.`,
+        });
+        return;
       }
 
-      if (!apiSucceeded && !firestoreSucceeded) {
-        if (apiResult.status === 429) {
-          setErrors({ general: t.contactErrRateLimit });
-          return;
+      const contentType = apiResponse.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) {
+        setErrors({
+          general:
+            lang === 'bn'
+              ? `সার্ভার থেকে সঠিক API রেসপন্স পাওয়া যায়নি (HTTP ${apiResponse.status})।`
+              : `Unexpected response from contact API (HTTP ${apiResponse.status}).`,
+        });
+        return;
+      }
+
+      const apiData = await apiResponse
+        .json()
+        .catch(() => ({} as { ok?: boolean; error?: string }));
+
+      if (apiResponse.status === 429) {
+        setErrors({
+          general:
+            typeof apiData?.error === 'string' && apiData.error.length > 0
+              ? apiData.error
+              : t.contactErrRateLimit,
+        });
+        return;
+      }
+
+      if (!apiResponse.ok || !apiData?.ok) {
+        setErrors({
+          general:
+            typeof apiData?.error === 'string' && apiData.error.length > 0
+              ? apiData.error
+              : lang === 'bn'
+                ? `মেসেজ API ত্রুটি (HTTP ${apiResponse.status})। অনুগ্রহ করে আবার চেষ্টা করুন।`
+                : `Contact API error (HTTP ${apiResponse.status}). Please try again.`,
+        });
+        return;
+      }
+
+      // Step 2: Persist validated message to Firebase Firestore (gen-lang-client-0239896468)
+      // Success is ONLY shown if Firestore Database save succeeds.
+      try {
+        await setDoc(doc(db, 'messages', messageId), {
+          name: cleanName,
+          email: cleanEmail,
+          message: cleanMsg,
+          status: 'unread',
+          createdAt: serverTimestamp(),
+        });
+      } catch (firestoreErr) {
+        try {
+          handleFirestoreError(firestoreErr, OperationType.CREATE, path);
+        } catch {
+          // Structured error logged via handleFirestoreError; surface clear user message below
         }
-        if (apiResult.status === 400 && typeof apiResult.error === 'string' && apiResult.error.length > 0) {
-          setErrors({ general: apiResult.error });
-          return;
-        }
-        setErrors({ general: t.contactErrGeneric });
+        const rawCode =
+          typeof firestoreErr === 'object' && firestoreErr !== null && 'code' in firestoreErr
+            ? String((firestoreErr as { code?: unknown }).code)
+            : '';
+        const rawMessage =
+          firestoreErr instanceof Error ? firestoreErr.message : String(firestoreErr);
+        const detail = rawCode ? `${rawCode}: ${rawMessage}` : rawMessage;
+        setErrors({
+          general:
+            lang === 'bn'
+              ? `ডাটাবেজে মেসেজ সংরক্ষণ করা যায়নি (${detail})। অনুগ্রহ করে আবার চেষ্টা করুন।`
+              : `Could not save message to Firestore database (${detail}). Please try again.`,
+        });
         return;
       }
 
@@ -244,8 +280,9 @@ export function ContactFormSection({
       setMessage('');
       setHoneypot('');
       formLoadedAtRef.current = Date.now();
-    } catch {
-      setErrors({ general: t.contactErrGeneric });
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : t.contactErrGeneric;
+      setErrors({ general: detail });
     } finally {
       setIsSubmitting(false);
     }

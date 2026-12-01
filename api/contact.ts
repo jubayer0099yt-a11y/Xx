@@ -102,6 +102,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
           Authorization: `Bearer ${resendKey.trim()}`,
           'Content-Type': 'application/json',
         },
+        signal: AbortSignal.timeout(4000),
         body: JSON.stringify({
           from: 'JUBAYER Contact <onboarding@resend.dev>',
           to: [recipientEmail],
