@@ -11,8 +11,6 @@ import {
   doc,
   getDoc,
   onSnapshot,
-  orderBy,
-  query,
   serverTimestamp,
   setDoc,
   updateDoc,
@@ -162,10 +160,11 @@ export function AdminPage({
   const [isSubmittingAuth, setIsSubmittingAuth] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
 
-  // Server inbox messages + Real-Time Firebase Firestore messages (jubayer4732@gmail.com)
+  // Server inbox messages + Real-Time SSE + Real-Time Firebase Firestore messages
   const [serverMessages, setServerMessages] = useState<AdminMessageRecord[]>([]);
   const [firestoreMessages, setFirestoreMessages] = useState<AdminMessageRecord[]>([]);
   const [isLoadingMessages, setIsLoadingMessages] = useState(false);
+  const [isServerStreamLive, setIsServerStreamLive] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
 
   const [cloudUser, setCloudUser] = useState<FirebaseUser | null>(null);
@@ -179,8 +178,11 @@ export function AdminPage({
   const [busyMessageId, setBusyMessageId] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
-  const initialSnapshotLoadedRef = useRef(false);
-  const prevFirestoreCountRef = useRef(0);
+  const soundEnabledRef = useRef(soundEnabled);
+  soundEnabledRef.current = soundEnabled;
+  const initialServerStreamLoadedRef = useRef(false);
+  const initialFirestoreLoadedRef = useRef(false);
+  const knownMessageIdsRef = useRef<Set<string>>(new Set());
 
   // Check server configuration status & existing HttpOnly session cookie on mount
   useEffect(() => {
@@ -265,9 +267,11 @@ export function AdminPage({
     setAdminUsername(null);
     setServerMessages([]);
     setFirestoreMessages([]);
+    setIsServerStreamLive(false);
     setConfirmDeleteId(null);
-    initialSnapshotLoadedRef.current = false;
-    prevFirestoreCountRef.current = 0;
+    initialServerStreamLoadedRef.current = false;
+    initialFirestoreLoadedRef.current = false;
+    knownMessageIdsRef.current = new Set();
     if (errorMsg) {
       setAuthError(errorMsg);
     }
@@ -325,15 +329,190 @@ export function AdminPage({
     [buildAuthHeaders, clearSession, lang]
   );
 
-  // Fetch server messages + light background polling while admin dashboard is active
+  // Subscribe to instant Server-Sent Events (/api/admin/stream) with automatic polling fallback (for serverless hosts)
   useEffect(() => {
-    if (!isAuthenticated) return;
+    if (!isAuthenticated) {
+      setIsServerStreamLive(false);
+      return;
+    }
+
+    let cancelled = false;
+    let streamController: AbortController | null = null;
+    let fallbackPollId: number | null = null;
+    let reconnectTimerId: number | null = null;
+
+    const startFallbackPolling = () => {
+      if (fallbackPollId !== null || cancelled) return;
+      fallbackPollId = window.setInterval(() => {
+        void fetchServerMessages(true);
+      }, 4000);
+    };
+
+    const stopFallbackPolling = () => {
+      if (fallbackPollId !== null) {
+        window.clearInterval(fallbackPollId);
+        fallbackPollId = null;
+      }
+    };
+
+    const applyServerStreamEvent = (rawPayload: string) => {
+      try {
+        const event = JSON.parse(rawPayload) as
+          | { type: 'snapshot'; messages: AdminMessageRecord[] }
+          | { type: 'created'; message: AdminMessageRecord }
+          | { type: 'updated'; message: AdminMessageRecord }
+          | { type: 'deleted'; id: string };
+
+        if (event.type === 'snapshot' && Array.isArray(event.messages)) {
+          const normalized = event.messages.map((item) => ({
+            ...item,
+            source: 'server' as const,
+          }));
+          let hasNewMessage = false;
+          for (const item of normalized) {
+            if (!knownMessageIdsRef.current.has(item.id)) {
+              if (initialServerStreamLoadedRef.current) {
+                hasNewMessage = true;
+              }
+              knownMessageIdsRef.current.add(item.id);
+            }
+          }
+          if (hasNewMessage) {
+            playCopySound(soundEnabledRef.current);
+          }
+          initialServerStreamLoadedRef.current = true;
+          setServerMessages(normalized);
+          setIsLoadingMessages(false);
+          return;
+        }
+
+        if (event.type === 'created' && event.message) {
+          const incoming: AdminMessageRecord = {
+            ...event.message,
+            source: 'server' as const,
+          };
+          if (!knownMessageIdsRef.current.has(incoming.id)) {
+            knownMessageIdsRef.current.add(incoming.id);
+            playCopySound(soundEnabledRef.current);
+          }
+          setServerMessages((prev) => [
+            incoming,
+            ...prev.filter((item) => item.id !== incoming.id),
+          ]);
+          return;
+        }
+
+        if (event.type === 'updated' && event.message) {
+          const updated: AdminMessageRecord = {
+            ...event.message,
+            source: 'server' as const,
+          };
+          setServerMessages((prev) =>
+            prev.map((item) => (item.id === updated.id ? updated : item))
+          );
+          return;
+        }
+
+        if (event.type === 'deleted' && typeof event.id === 'string') {
+          knownMessageIdsRef.current.delete(event.id);
+          setServerMessages((prev) => prev.filter((item) => item.id !== event.id));
+        }
+      } catch {
+        // Ignore malformed SSE event chunks
+      }
+    };
+
+    const connectStream = async () => {
+      if (cancelled) return;
+      streamController?.abort();
+      const controller = new AbortController();
+      streamController = controller;
+
+      try {
+        const res = await fetch('/api/admin/stream', {
+          credentials: 'include',
+          cache: 'no-store',
+          headers: buildAuthHeaders({ Accept: 'text/event-stream' }),
+          signal: controller.signal,
+        });
+
+        if (res.status === 401) {
+          clearSession(
+            lang === 'bn'
+              ? 'সেশন শেষ হয়ে গেছে। অনুগ্রহ করে আবার লগইন করুন।'
+              : 'Session expired. Please sign in again.'
+          );
+          return;
+        }
+
+        const contentType = res.headers.get('content-type') || '';
+        if (!res.ok || !res.body || !contentType.includes('text/event-stream')) {
+          setIsServerStreamLive(false);
+          void fetchServerMessages(false);
+          startFallbackPolling();
+          return;
+        }
+
+        stopFallbackPolling();
+        setIsServerStreamLive(true);
+        setActionError(null);
+
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+
+        while (!cancelled) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const frames = buffer.split(/\r?\n\r?\n/);
+          buffer = frames.pop() ?? '';
+
+          for (const frame of frames) {
+            const lines = frame.split(/\r?\n/);
+            const dataLines: string[] = [];
+            for (const line of lines) {
+              if (line.startsWith('data:')) {
+                dataLines.push(line.slice(5).trimStart());
+              }
+            }
+            if (dataLines.length > 0) {
+              applyServerStreamEvent(dataLines.join('\n'));
+            }
+          }
+        }
+
+        if (!cancelled) {
+          setIsServerStreamLive(false);
+          startFallbackPolling();
+          reconnectTimerId = window.setTimeout(() => {
+            void connectStream();
+          }, 2500);
+        }
+      } catch (err) {
+        if (cancelled) return;
+        if (err instanceof DOMException && err.name === 'AbortError') return;
+        setIsServerStreamLive(false);
+        startFallbackPolling();
+        reconnectTimerId = window.setTimeout(() => {
+          void connectStream();
+        }, 3000);
+      }
+    };
+
     void fetchServerMessages(false);
-    const intervalId = window.setInterval(() => {
-      void fetchServerMessages(true);
-    }, 8000);
-    return () => window.clearInterval(intervalId);
-  }, [isAuthenticated, fetchServerMessages]);
+    void connectStream();
+
+    return () => {
+      cancelled = true;
+      setIsServerStreamLive(false);
+      stopFallbackPolling();
+      if (reconnectTimerId !== null) {
+        window.clearTimeout(reconnectTimerId);
+      }
+      streamController?.abort();
+    };
+  }, [isAuthenticated, buildAuthHeaders, clearSession, fetchServerMessages, lang]);
 
   // Monitor Firebase Auth state strictly AFTER server-side Admin authentication succeeds
   useEffect(() => {
@@ -404,14 +583,12 @@ export function AdminPage({
       return;
     }
 
-    const messagesQuery = query(
-      collection(db, 'messages'),
-      orderBy('createdAt', 'desc')
-    );
-
+    // Query without orderBy so Firestore Enterprise never blocks on missing composite/field indexes;
+    // client-side useMemo handles descending createdAt sorting deterministically.
     const unsubscribe = onSnapshot(
-      messagesQuery,
+      collection(db, 'messages'),
       (snapshot) => {
+        setCloudError(null);
         const nextList: AdminMessageRecord[] = snapshot.docs.map((docSnap) => {
           const data = docSnap.data();
           return {
@@ -426,31 +603,37 @@ export function AdminPage({
           };
         });
 
-        if (
-          initialSnapshotLoadedRef.current &&
-          nextList.length > prevFirestoreCountRef.current
-        ) {
-          playCopySound(soundEnabled);
+        let hasNewCloudMessage = false;
+        for (const item of nextList) {
+          if (!knownMessageIdsRef.current.has(item.id)) {
+            if (initialFirestoreLoadedRef.current) {
+              hasNewCloudMessage = true;
+            }
+            knownMessageIdsRef.current.add(item.id);
+          }
         }
-        initialSnapshotLoadedRef.current = true;
-        prevFirestoreCountRef.current = nextList.length;
+        if (hasNewCloudMessage) {
+          playCopySound(soundEnabledRef.current);
+        }
+        initialFirestoreLoadedRef.current = true;
         setFirestoreMessages(nextList);
       },
       (error) => {
         try {
           handleFirestoreError(error, OperationType.LIST, 'messages');
-        } catch (wrapped) {
+        } catch {
+          const rawMsg = error instanceof Error ? error.message : String(error);
           setCloudError(
-            wrapped instanceof Error
-              ? wrapped.message
-              : 'Real-time Firestore sync error.'
+            lang === 'bn'
+              ? `রিয়েল-টাইম ক্লাউড সিঙ্ক এরর: ${rawMsg}`
+              : `Real-time Firestore sync error: ${rawMsg}`
           );
         }
       }
     );
 
     return () => unsubscribe();
-  }, [isAuthenticated, isCloudAdminVerified, soundEnabled]);
+  }, [isAuthenticated, isCloudAdminVerified, lang]);
 
   // Merge real-time Firestore messages + server inbox messages seamlessly
   const messages = useMemo(() => {
@@ -742,8 +925,7 @@ export function AdminPage({
     playTapSound(soundEnabled);
     setIsCloudAdminVerified(false);
     setFirestoreMessages([]);
-    initialSnapshotLoadedRef.current = false;
-    prevFirestoreCountRef.current = 0;
+    initialFirestoreLoadedRef.current = false;
     try {
       await firebaseSignOut(auth);
     } catch {
@@ -1224,14 +1406,18 @@ export function AdminPage({
       ) : (
         /* Authenticated Admin Inbox Dashboard */
         <div className="space-y-5">
-          {/* Real-Time Cloud Inbox Connection Bar (jubayer4732@gmail.com) */}
+          {/* Real-Time Inbox & Cloud Sync Bar */}
           <div
             className={`rounded-2xl border p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
               isCloudAdminVerified
                 ? isLight
                   ? 'bg-emerald-50/90 border-emerald-200 text-emerald-900'
                   : 'bg-emerald-500/10 border-emerald-400/30 text-emerald-100'
-                : cardSurface
+                : isServerStreamLive
+                  ? isLight
+                    ? 'bg-emerald-50/70 border-amber-300 text-slate-900'
+                    : 'bg-[#07162e]/90 border-emerald-400/30 text-emerald-50'
+                  : cardSurface
             }`}
           >
             {isCloudAdminVerified && cloudUser ? (
@@ -1239,9 +1425,14 @@ export function AdminPage({
                 <div className="flex items-center gap-2.5 min-w-0">
                   <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse shrink-0" />
                   <div className="min-w-0">
-                    <div className="text-xs font-semibold flex items-center gap-1.5">
+                    <div className="text-xs font-semibold flex items-center gap-1.5 flex-wrap">
                       <Radio className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
                       <span>{t.adminRealtimeLive}</span>
+                      {isServerStreamLive && (
+                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/20 border border-emerald-400/30">
+                          SSE + Cloud
+                        </span>
+                      )}
                     </div>
                     <div className="text-[11px] opacity-80 font-mono truncate">
                       {cloudUser.email || PRIMARY_ADMIN_GMAIL}
@@ -1264,11 +1455,29 @@ export function AdminPage({
             ) : (
               <>
                 <div className="flex items-start gap-2.5">
-                  <div className="w-9 h-9 rounded-xl bg-amber-400/15 border border-amber-400/30 text-amber-400 flex items-center justify-center shrink-0">
-                    <Cloud className="w-4 h-4" />
+                  <div
+                    className={`w-9 h-9 rounded-xl border flex items-center justify-center shrink-0 ${
+                      isServerStreamLive
+                        ? 'bg-emerald-500/15 border-emerald-400/35 text-emerald-400'
+                        : 'bg-amber-400/15 border-amber-400/30 text-amber-400'
+                    }`}
+                  >
+                    {isServerStreamLive ? (
+                      <Radio className="w-4 h-4 animate-pulse" />
+                    ) : (
+                      <Cloud className="w-4 h-4" />
+                    )}
                   </div>
                   <div>
-                    <div className="text-xs font-semibold">{t.adminRealtimeConnectTitle}</div>
+                    <div className="text-xs font-semibold flex items-center gap-2 flex-wrap">
+                      <span>{t.adminRealtimeConnectTitle}</span>
+                      {isServerStreamLive && (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-500/15 text-emerald-400 border border-emerald-400/30">
+                          <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                          {lang === 'bn' ? 'লাইভ স্ট্রিম চালু' : 'Live Stream On'}
+                        </span>
+                      )}
+                    </div>
                     <p
                       className={`text-[11px] mt-0.5 ${
                         isLight ? 'text-slate-600' : 'text-slate-300/80'

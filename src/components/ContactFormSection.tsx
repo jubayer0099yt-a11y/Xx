@@ -175,8 +175,7 @@ export function ContactFormSection({
     const path = `messages/${messageId}`;
 
     try {
-      let apiSucceeded = false;
-      try {
+      const apiPromise = (async () => {
         const response = await fetch('/api/contact', {
           method: 'POST',
           headers: {
@@ -193,48 +192,46 @@ export function ContactFormSection({
         });
 
         const data = await response.json().catch(() => ({} as { ok?: boolean; error?: string }));
-        if (response.status === 429) {
-          setErrors({ general: t.contactErrRateLimit });
-          return;
-        }
-        if (response.status === 400) {
-          setErrors({
-            general:
-              typeof data?.error === 'string' && data.error.length > 0
-                ? data.error
-                : t.contactErrGeneric,
-          });
-          return;
-        }
-        if (response.ok && data?.ok) {
-          apiSucceeded = true;
-        }
-      } catch {
-        // Continue to Firestore persistence so real-time inbox still receives the message
-      }
+        return { status: response.status, ok: response.ok && Boolean(data?.ok), error: data?.error };
+      })();
 
-      // Persist validated message directly into Firebase Firestore for real-time Admin Inbox
-      let firestoreSucceeded = false;
-      try {
-        await setDoc(doc(db, 'messages', messageId), {
-          name: cleanName,
-          email: cleanEmail,
-          message: cleanMsg,
-          status: 'unread',
-          createdAt: serverTimestamp(),
-        });
-        firestoreSucceeded = true;
-      } catch (firestoreErr) {
-        if (!apiSucceeded) {
-          try {
-            handleFirestoreError(firestoreErr, OperationType.CREATE, path);
-          } catch {
-            // Handled below if both failed
-          }
+      const firestorePromise = setDoc(doc(db, 'messages', messageId), {
+        name: cleanName,
+        email: cleanEmail,
+        message: cleanMsg,
+        status: 'unread',
+        createdAt: serverTimestamp(),
+      });
+
+      const [apiSettled, firestoreSettled] = await Promise.allSettled([
+        apiPromise,
+        firestorePromise,
+      ]);
+
+      const apiResult =
+        apiSettled.status === 'fulfilled'
+          ? apiSettled.value
+          : { status: 0, ok: false, error: undefined };
+      const apiSucceeded = apiResult.ok;
+      const firestoreSucceeded = firestoreSettled.status === 'fulfilled';
+
+      if (!firestoreSucceeded) {
+        try {
+          handleFirestoreError(firestoreSettled.reason, OperationType.CREATE, path);
+        } catch {
+          // Diagnostic logged; only fail user flow if backend persistence also failed
         }
       }
 
       if (!apiSucceeded && !firestoreSucceeded) {
+        if (apiResult.status === 429) {
+          setErrors({ general: t.contactErrRateLimit });
+          return;
+        }
+        if (apiResult.status === 400 && typeof apiResult.error === 'string' && apiResult.error.length > 0) {
+          setErrors({ general: apiResult.error });
+          return;
+        }
         setErrors({ general: t.contactErrGeneric });
         return;
       }

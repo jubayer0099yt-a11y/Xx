@@ -8,6 +8,7 @@ import {
   setNoStoreHeaders,
   verifyCsrfRequest,
 } from '../../_lib/http.js';
+import { emitContactInboxEvent } from '../../_lib/events.js';
 import {
   readContactMessages,
   StoredContactMessage,
@@ -60,6 +61,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
     };
     existing[idx] = updated;
     writeContactMessages(existing);
+    emitContactInboxEvent({ type: 'updated', message: updated });
 
     return sendJson(res, 200, {
       ok: true,
@@ -75,5 +77,6 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
   }
 
   writeContactMessages(filtered);
+  emitContactInboxEvent({ type: 'deleted', id: messageId });
   return sendJson(res, 200, { ok: true });
 }

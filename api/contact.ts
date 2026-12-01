@@ -7,8 +7,10 @@ import {
   parseJsonBody,
   sendJson,
 } from './_lib/http.js';
+import { emitContactInboxEvent } from './_lib/events.js';
 import {
   readContactMessages,
+  StoredContactMessage,
   VALID_ID_REGEX,
   writeContactMessages,
 } from './_lib/storage.js';
@@ -125,7 +127,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
 
   try {
     const existing = readContactMessages();
-    existing.push({
+    const newEntry: StoredContactMessage = {
       id,
       name: cleanName,
       email: cleanEmail,
@@ -134,8 +136,10 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
       deliveredVia,
       createdAt: new Date().toISOString(),
       updatedAt: null,
-    });
+    };
+    existing.push(newEntry);
     writeContactMessages(existing);
+    emitContactInboxEvent({ type: 'created', message: newEntry });
   } catch {
     return sendJson(res, 500, {
       ok: false,
