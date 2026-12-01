@@ -30,13 +30,27 @@ function getSessionSecret(): string {
   if (envSecret && envSecret.length >= 16) {
     return envSecret;
   }
+  const serverCredentialMaterial =
+    process.env.ADMIN_PASSWORD_HASH?.trim() || process.env.ADMIN_PASSWORD || '';
+  if (process.env.VERCEL && serverCredentialMaterial.length > 0) {
+    const scope =
+      process.env.VERCEL_PROJECT_ID || process.env.ADMIN_USERNAME?.trim() || 'jubayer-admin';
+    return crypto
+      .createHmac('sha256', serverCredentialMaterial)
+      .update(`jubayer-admin-session-v1:${scope}`)
+      .digest('hex');
+  }
   return fallbackSessionSecret;
 }
 
 export function hasMissingServerlessSessionSecret(): boolean {
   if (!process.env.VERCEL) return false;
   const envSecret = process.env.ADMIN_SESSION_SECRET?.trim();
-  return !envSecret || envSecret.length < 16;
+  if (envSecret && envSecret.length >= 16) return false;
+  const hasServerCredential = Boolean(
+    process.env.ADMIN_PASSWORD_HASH?.trim() || process.env.ADMIN_PASSWORD
+  );
+  return !hasServerCredential;
 }
 
 export function timingSafeTextEqual(a: string, b: string): boolean {
@@ -215,7 +229,11 @@ export function verifyAdminToken(token: string): AdminTokenPayload | null {
     if (revokedTokenJtis.has(payload.jti)) return null;
 
     const admin = getConfiguredAdmin();
-    if (!admin.configured || !admin.username || !timingSafeTextEqual(payload.sub, admin.username)) {
+    if (
+      !admin.configured ||
+      !admin.username ||
+      !timingSafeTextEqual(payload.sub.toLowerCase(), admin.username.toLowerCase())
+    ) {
       return null;
     }
     return payload as AdminTokenPayload;

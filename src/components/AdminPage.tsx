@@ -129,15 +129,36 @@ export function AdminPage({
 
   const [statusLoading, setStatusLoading] = useState(true);
   const [isConfigured, setIsConfigured] = useState(true);
+  const [isServerlessUnconfigured, setIsServerlessUnconfigured] = useState(false);
   const [apiUnreachable, setApiUnreachable] = useState(false);
 
-  // Server-verified HttpOnly cookie session state (no token stored in JS or browser storage)
+  // Server-verified session state: HttpOnly cookie + in-memory Bearer ref (never stored in localStorage/sessionStorage)
+  const sessionTokenRef = useRef<string | null>(null);
   const [isAuthenticated, setIsAuthenticated] = useState(false);
   const [adminUsername, setAdminUsername] = useState<string | null>(null);
+
+  const buildAuthHeaders = useCallback(
+    (extra: Record<string, string> = {}): Record<string, string> => {
+      const headers: Record<string, string> = {
+        'X-Requested-With': 'XMLHttpRequest',
+        ...extra,
+      };
+      if (sessionTokenRef.current) {
+        headers.Authorization = `Bearer ${sessionTokenRef.current}`;
+      }
+      return headers;
+    },
+    []
+  );
 
   const [usernameInput, setUsernameInput] = useState('');
   const [passwordInput, setPasswordInput] = useState('');
   const [showPassword, setShowPassword] = useState(false);
+  const [isResetMode, setIsResetMode] = useState(false);
+  const [resetEnvHint, setResetEnvHint] = useState<{
+    username: string;
+    scryptHash: string;
+  } | null>(null);
   const [isSubmittingAuth, setIsSubmittingAuth] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
 
@@ -196,14 +217,19 @@ export function AdminPage({
 
         if (active) {
           setApiUnreachable(false);
-          setIsConfigured(statusData.configured || statusData.missingSessionSecret);
+          const serverlessMissingEnv =
+            Boolean(statusData.isServerless) && !statusData.configured && !statusData.invalidHashConfig;
+          setIsServerlessUnconfigured(serverlessMissingEnv);
+          setIsConfigured(
+            statusData.configured || statusData.missingSessionSecret || Boolean(statusData.isServerless)
+          );
           if (statusData.invalidHashConfig) {
             setAuthError(t.adminInvalidHashConfig);
-          } else if (statusData.missingSessionSecret) {
+          } else if (serverlessMissingEnv || statusData.missingSessionSecret) {
             setAuthError(
               lang === 'bn'
-                ? 'Vercel Environment Variables-এ ADMIN_USERNAME, ADMIN_PASSWORD এবং ADMIN_SESSION_SECRET (১৬+ অক্ষর) সেট করে Redeploy করুন।'
-                : 'Set ADMIN_USERNAME, ADMIN_PASSWORD, and ADMIN_SESSION_SECRET (16+ chars) in Vercel Environment Variables and redeploy.'
+                ? 'Vercel Project Settings → Environment Variables-এ ADMIN_USERNAME ও ADMIN_PASSWORD সেট করে Redeploy করুন (ঐচ্ছিক: ADMIN_SESSION_SECRET)।'
+                : 'Add ADMIN_USERNAME and ADMIN_PASSWORD in Vercel Project Settings → Environment Variables and redeploy.'
             );
           }
         }
@@ -234,6 +260,7 @@ export function AdminPage({
   }, [lang, t.adminApiUnreachable, t.adminInvalidHashConfig]);
 
   const clearSession = useCallback((errorMsg?: string) => {
+    sessionTokenRef.current = null;
     setIsAuthenticated(false);
     setAdminUsername(null);
     setServerMessages([]);
@@ -256,6 +283,7 @@ export function AdminPage({
         const res = await fetch('/api/admin/messages', {
           credentials: 'include',
           cache: 'no-store',
+          headers: buildAuthHeaders(),
         });
         if (res.status === 401) {
           clearSession(
@@ -294,7 +322,7 @@ export function AdminPage({
         }
       }
     },
-    [clearSession, lang]
+    [buildAuthHeaders, clearSession, lang]
   );
 
   // Fetch server messages + light background polling while admin dashboard is active
@@ -442,15 +470,147 @@ export function AdminPage({
     e.preventDefault();
     playTapSound(soundEnabled);
     setAuthError(null);
+    setResetEnvHint(null);
 
     if (apiUnreachable) {
       setAuthError(t.adminApiUnreachable);
       return;
     }
 
+    if (isServerlessUnconfigured && !isResetMode) {
+      setAuthError(
+        lang === 'bn'
+          ? 'Vercel Project Settings → Environment Variables-এ ADMIN_USERNAME ও ADMIN_PASSWORD সেট করে Redeploy করুন।'
+          : 'Configure ADMIN_USERNAME and ADMIN_PASSWORD in Vercel Environment Variables and redeploy.'
+      );
+      return;
+    }
+
     const cleanUsername = usernameInput.trim();
     if (!cleanUsername || !passwordInput) {
       setAuthError(t.adminErrRequired);
+      return;
+    }
+
+    if (isResetMode) {
+      setIsSubmittingAuth(true);
+      try {
+        const cred = await signInWithPopup(auth, cloudInboxProvider);
+        const signedEmail = cred.user.email?.trim().toLowerCase() || '';
+        if (!cred.user.emailVerified || !isAuthorizedAdminEmail(signedEmail)) {
+          setAuthError(
+            lang === 'bn'
+              ? 'শুধুমাত্র jubayer4732@gmail.com বা jubayer0099yt@gmail.com দিয়ে রিসেট করা যাবে।'
+              : 'Only jubayer4732@gmail.com or jubayer0099yt@gmail.com can reset credentials.'
+          );
+          await firebaseSignOut(auth).catch(() => {});
+          return;
+        }
+
+        const idToken = await cred.user.getIdToken();
+        const res = await fetch('/api/admin/reset', {
+          method: 'POST',
+          credentials: 'include',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'XMLHttpRequest',
+          },
+          body: JSON.stringify({
+            idToken,
+            username: cleanUsername,
+            password: passwordInput,
+          }),
+        });
+
+        const contentType = res.headers.get('content-type') || '';
+        if (!contentType.includes('application/json')) {
+          setApiUnreachable(true);
+          setAuthError(t.adminApiUnreachable);
+          return;
+        }
+
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data?.ok) {
+          if (
+            (data?.code === 'VERCEL_ENV_REQUIRED' || data?.code === 'ENV_OVERRIDE_ACTIVE') &&
+            typeof data?.scryptHash === 'string'
+          ) {
+            setResetEnvHint({
+              username: cleanUsername,
+              scryptHash: data.scryptHash,
+            });
+            setAuthError(
+              lang === 'bn'
+                ? 'এই হোস্টিংয়ে Environment Variables ব্যবহার হচ্ছে। নিচের ADMIN_USERNAME ও ADMIN_PASSWORD_HASH (অথবা ADMIN_PASSWORD) আপনার Vercel/Secrets-এ আপডেট করে Redeploy করুন।'
+                : typeof data.error === 'string'
+                  ? data.error
+                  : 'Update environment variables with the generated credentials.'
+            );
+            return;
+          }
+
+          setAuthError(
+            typeof data?.error === 'string' && data.error.length > 0
+              ? data.error
+              : 'Could not reset admin credentials.'
+          );
+          return;
+        }
+
+        const issuedToken =
+          typeof data.token === 'string' && data.token.length > 0 ? data.token : null;
+        sessionTokenRef.current = issuedToken;
+
+        const sessionVerifyRes = await fetch('/api/admin/session', {
+          credentials: 'include',
+          cache: 'no-store',
+          headers: buildAuthHeaders(),
+        });
+        if (!sessionVerifyRes.ok) {
+          sessionTokenRef.current = null;
+          setAuthError(
+            lang === 'bn'
+              ? 'সেশন যাচাই করা যায়নি। অনুগ্রহ করে আবার চেষ্টা করুন।'
+              : 'Session verification failed. Please try again.'
+          );
+          return;
+        }
+
+        setIsResetMode(false);
+        setApiUnreachable(false);
+        setIsConfigured(true);
+        setIsAuthenticated(true);
+        setAdminUsername(typeof data.username === 'string' ? data.username : cleanUsername);
+        setPasswordInput('');
+        playCopySound(soundEnabled);
+      } catch (error: unknown) {
+        const code =
+          typeof error === 'object' && error !== null && 'code' in error
+            ? String((error as { code?: unknown }).code)
+            : '';
+        if (code === 'auth/unauthorized-domain') {
+          const host = typeof window !== 'undefined' ? window.location.hostname : 'this domain';
+          setAuthError(
+            lang === 'bn'
+              ? `এই ডোমেইন (${host}) Firebase Console → Authentication → Settings → Authorized domains-এ যোগ করুন।`
+              : `Add (${host}) to Firebase Console → Authentication → Settings → Authorized domains.`
+          );
+        } else if (code === 'auth/popup-blocked') {
+          setAuthError(
+            lang === 'bn'
+              ? 'ব্রাউজারে পপআপ ব্লক করা আছে। পপআপ Allow করে আবার চেষ্টা করুন।'
+              : 'Browser blocked the popup. Please allow popups and try again.'
+          );
+        } else if (code !== 'auth/popup-closed-by-user') {
+          setAuthError(
+            lang === 'bn'
+              ? 'Gmail যাচাই বা রিসেট সম্পন্ন করা যায়নি। আবার চেষ্টা করুন।'
+              : 'Unable to verify Gmail or reset credentials. Please try again.'
+          );
+        }
+      } finally {
+        setIsSubmittingAuth(false);
+      }
       return;
     }
 
@@ -508,15 +668,21 @@ export function AdminPage({
         return;
       }
 
+      const issuedToken =
+        typeof data.token === 'string' && data.token.length > 0 ? data.token : null;
+      sessionTokenRef.current = issuedToken;
+
       const sessionVerifyRes = await fetch('/api/admin/session', {
         credentials: 'include',
         cache: 'no-store',
+        headers: buildAuthHeaders(),
       });
       if (!sessionVerifyRes.ok) {
+        sessionTokenRef.current = null;
         setAuthError(
           lang === 'bn'
-            ? 'সেশন কুকি সংরক্ষণ করা যায়নি। অনুগ্রহ করে HTTPS বা কুকি অনুমোদিত ব্রাউজারে চেষ্টা করুন।'
-            : 'Session cookie was rejected by browser. Ensure cookies are enabled and try again.'
+            ? 'সেশন যাচাই করা যায়নি। অনুগ্রহ করে আবার চেষ্টা করুন।'
+            : 'Session verification failed. Please try again.'
         );
         return;
       }
@@ -587,15 +753,14 @@ export function AdminPage({
 
   const handleSignOut = async () => {
     playTapSound(soundEnabled);
+    const logoutHeaders = buildAuthHeaders();
     clearSession();
     setPasswordInput('');
     try {
       await fetch('/api/admin/logout', {
         method: 'POST',
         credentials: 'include',
-        headers: {
-          'X-Requested-With': 'XMLHttpRequest',
-        },
+        headers: logoutHeaders,
       });
     } catch {
       // Ignore network errors on logout cleanup
@@ -629,10 +794,9 @@ export function AdminPage({
         const res = await fetch(`/api/admin/messages/${encodeURIComponent(msg.id)}`, {
           method: 'PATCH',
           credentials: 'include',
-          headers: {
+          headers: buildAuthHeaders({
             'Content-Type': 'application/json',
-            'X-Requested-With': 'XMLHttpRequest',
-          },
+          }),
           body: JSON.stringify({ status: nextStatus }),
         });
 
@@ -689,9 +853,7 @@ export function AdminPage({
         const res = await fetch(`/api/admin/messages/${encodeURIComponent(msgId)}`, {
           method: 'DELETE',
           credentials: 'include',
-          headers: {
-            'X-Requested-With': 'XMLHttpRequest',
-          },
+          headers: buildAuthHeaders(),
         });
 
         if (res.status === 401) {
@@ -876,14 +1038,22 @@ export function AdminPage({
                 <span>JUBAYER PRIVATE ADMIN</span>
               </div>
               <h1 className="font-display text-xl sm:text-2xl font-bold pt-1">
-                {isConfigured ? t.adminSignInTitle : t.adminSetupTitle}
+                {isResetMode
+                  ? t.adminResetTitle
+                  : isConfigured
+                    ? t.adminSignInTitle
+                    : t.adminSetupTitle}
               </h1>
               <p
                 className={`text-xs sm:text-sm ${
                   isLight ? 'text-slate-600' : 'text-slate-300/85'
                 }`}
               >
-                {isConfigured ? t.adminSignInDesc : t.adminSetupDesc}
+                {isResetMode
+                  ? t.adminResetDesc
+                  : isConfigured
+                    ? t.adminSignInDesc
+                    : t.adminSetupDesc}
               </p>
             </div>
           </div>
@@ -964,6 +1134,41 @@ export function AdminPage({
               </p>
             )}
 
+            {resetEnvHint && (
+              <div
+                className={`text-xs rounded-xl p-3 border space-y-2 ${
+                  isLight
+                    ? 'bg-amber-50 border-amber-200 text-slate-800'
+                    : 'bg-amber-500/10 border-amber-400/30 text-amber-100'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-mono truncate">
+                    ADMIN_USERNAME={resetEnvHint.username}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyText(resetEnvHint.username, 'reset-user')}
+                    className="px-2 py-0.5 rounded bg-amber-400/20 hover:bg-amber-400/30 text-[11px] font-semibold shrink-0"
+                  >
+                    {copiedId === 'reset-user' ? t.copied : t.copy}
+                  </button>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-mono truncate">
+                    ADMIN_PASSWORD_HASH={resetEnvHint.scryptHash}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyText(resetEnvHint.scryptHash, 'reset-hash')}
+                    className="px-2 py-0.5 rounded bg-amber-400/20 hover:bg-amber-400/30 text-[11px] font-semibold shrink-0"
+                  >
+                    {copiedId === 'reset-hash' ? t.copied : t.copy}
+                  </button>
+                </div>
+              </div>
+            )}
+
             <button
               type="submit"
               disabled={isSubmittingAuth}
@@ -972,15 +1177,48 @@ export function AdminPage({
               {isSubmittingAuth ? (
                 <>
                   <Loader2 className="w-4 h-4 animate-spin" />
-                  <span>{isConfigured ? t.adminSigningIn : t.adminSettingUp}</span>
+                  <span>
+                    {isResetMode
+                      ? t.adminResetting
+                      : isConfigured
+                        ? t.adminSigningIn
+                        : t.adminSettingUp}
+                  </span>
                 </>
               ) : (
                 <>
                   <ShieldCheck className="w-4 h-4" />
-                  <span>{isConfigured ? t.adminSignInBtn : t.adminSetupBtn}</span>
+                  <span>
+                    {isResetMode
+                      ? t.adminResetBtn
+                      : isConfigured
+                        ? t.adminSignInBtn
+                        : t.adminSetupBtn}
+                  </span>
                 </>
               )}
             </button>
+
+            {isConfigured && (
+              <div className="text-center pt-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    playTapSound(soundEnabled);
+                    setIsResetMode((prev) => !prev);
+                    setAuthError(null);
+                    setResetEnvHint(null);
+                  }}
+                  className={`text-xs font-medium underline underline-offset-4 transition-colors ${
+                    isLight
+                      ? 'text-amber-700 hover:text-amber-900'
+                      : 'text-amber-300/90 hover:text-amber-200'
+                  }`}
+                >
+                  {isResetMode ? t.adminBackToLogin : t.adminForgotLink}
+                </button>
+              </div>
+            )}
           </form>
         </div>
       ) : (

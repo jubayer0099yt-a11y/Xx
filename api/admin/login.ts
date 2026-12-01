@@ -74,7 +74,10 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
     return sendJson(res, 400, { ok: false, error: 'Username and password are required.' });
   }
 
-  const usernameValid = timingSafeTextEqual(cleanUsername, admin.username);
+  const usernameValid = timingSafeTextEqual(
+    cleanUsername.toLowerCase(),
+    admin.username.toLowerCase()
+  );
   const passwordValid = verifyPasswordScrypt(password, admin.passwordHash);
 
   if (!usernameValid || !passwordValid) {
@@ -90,5 +93,6 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
   return sendJson(res, 200, {
     ok: true,
     username: admin.username,
+    token,
   });
 }

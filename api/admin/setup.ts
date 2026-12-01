@@ -115,5 +115,6 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
   return sendJson(res, 201, {
     ok: true,
     username: cleanUsername,
+    token,
   });
 }

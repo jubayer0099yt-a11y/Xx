@@ -13,6 +13,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
     configured: admin.configured,
     invalidHashConfig: admin.invalidHashConfig,
     missingSessionSecret: admin.missingSessionSecret,
+    isServerless: Boolean(process.env.VERCEL),
     source: admin.source,
   });
 }

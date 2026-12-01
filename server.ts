@@ -8,6 +8,7 @@ import adminSetupHandler from './api/admin/setup.js';
 import adminLoginHandler from './api/admin/login.js';
 import adminSessionHandler from './api/admin/session.js';
 import adminLogoutHandler from './api/admin/logout.js';
+import adminResetHandler from './api/admin/reset.js';
 import adminMessagesHandler from './api/admin/messages/index.js';
 import adminMessageByIdHandler from './api/admin/messages/[id].js';
 import contactHandler from './api/contact.js';
@@ -28,6 +29,7 @@ async function startServer() {
   app.all('/api/admin/status', (req, res) => void adminStatusHandler(req, res));
   app.all('/api/admin/setup', (req, res) => void adminSetupHandler(req, res));
   app.all('/api/admin/login', (req, res) => void adminLoginHandler(req, res));
+  app.all('/api/admin/reset', (req, res) => void adminResetHandler(req, res));
   app.all('/api/admin/session', (req, res) => void adminSessionHandler(req, res));
   app.all('/api/admin/logout', (req, res) => void adminLogoutHandler(req, res));
   app.all('/api/admin/messages', (req, res) => void adminMessagesHandler(req, res));
