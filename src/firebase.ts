@@ -18,6 +18,8 @@ export const AUTHORIZED_ADMIN_EMAILS = [
   'jubayer0099yt@gmail.com',
 ] as const;
 
+export const FIREBASE_AUTH_SETTINGS_URL = `https://console.firebase.google.com/project/${firebaseConfig.projectId}/authentication/settings`;
+
 export function isAuthorizedAdminEmail(email: string | null | undefined): boolean {
   if (!email) return false;
   const normalized = email.trim().toLowerCase();
@@ -26,7 +28,6 @@ export function isAuthorizedAdminEmail(email: string | null | undefined): boolea
 
 export const cloudInboxProvider = new GoogleAuthProvider();
 cloudInboxProvider.setCustomParameters({
-  login_hint: PRIMARY_ADMIN_GMAIL,
   prompt: 'select_account',
 });
 
